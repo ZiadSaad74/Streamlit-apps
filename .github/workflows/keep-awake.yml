@@ -1,0 +1,83 @@
+# Keeps the three Streamlit Community Cloud apps from going to sleep.
+#
+# A plain GET of a Streamlit app URL only returns the static HTML shell (HTTP 200,
+# same bytes awake or asleep): it never starts the app's Python process, so curl-ing
+# the page does not count as a visit. The request behind the "Yes, get this app back
+# up!" button is a POST to /api/v2/app/resume, authorised by the CSRF token that
+# /api/v2/app/status returns in its x-csrf-token header (plus the _streamlit_csrf
+# cookie). This job does that every 6 hours, so the apps never reach the 12-hour
+# inactivity threshold.
+#
+# The resume endpoint is not documented by Streamlit. If it ever changes, this job
+# fails loudly in the Actions tab instead of failing silently.
+#
+# GitHub pauses scheduled workflows after 60 days without repo activity; if that
+# happens, re-enable the workflow from the Actions tab.
+
+name: Keep Streamlit apps awake
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keep-streamlit-awake
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Wake the three apps
+        run: |
+          set -uo pipefail
+          apps=(
+            https://leads-cities-analysis.streamlit.app
+            https://intern-form.streamlit.app
+            https://zomato-reviews-predictor.streamlit.app
+          )
+          failed=0
+          for APP_URL in "${apps[@]}"; do
+            echo "=== $APP_URL"
+            jar="$(mktemp)"
+
+            headers="$(curl -sS -L -D - -o /dev/null -c "$jar" -b "$jar" \
+              --max-time 45 --retry 2 --retry-delay 5 \
+              "$APP_URL/api/v2/app/status")"
+            if [ $? -ne 0 ]; then
+              echo "::error::$APP_URL did not respond"
+              failed=1; rm -f "$jar"; continue
+            fi
+            echo "status: $(printf '%s\n' "$headers" | head -1 | tr -d '\r')"
+            echo "state:  $(curl -sS -c "$jar" -b "$jar" --max-time 45 "$APP_URL/api/v2/app/status")"
+
+            token="$(printf '%s\n' "$headers" | tr -d '\r' \
+              | awk -F': ' 'tolower($1)=="x-csrf-token"{print $2}')"
+            if [ -z "$token" ]; then
+              echo "::error::$APP_URL returned no x-csrf-token"
+              failed=1; rm -f "$jar"; continue
+            fi
+
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -c "$jar" -b "$jar" \
+              -H "x-csrf-token: $token" \
+              -H "x-streamlit-machine-id: $(cat /proc/sys/kernel/random/uuid)" \
+              -H "origin: $APP_URL" -H "referer: $APP_URL/" \
+              --max-time 45 "$APP_URL/api/v2/app/resume")"
+            if [ $? -ne 0 ]; then
+              echo "::error::$APP_URL resume request failed"
+              failed=1
+            else
+              echo "resume: HTTP $code"
+              if [ "$code" -ge 400 ]; then
+                echo "::error::$APP_URL resume returned HTTP $code"
+                failed=1
+              fi
+            fi
+            rm -f "$jar"
+          done
+          exit "$failed"
